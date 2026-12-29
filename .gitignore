@@ -29,3 +29,8 @@ venv/
 dist/
 build/
 *.egg-info/
+
+aliases.json
+predictions.jsonl
+
+
