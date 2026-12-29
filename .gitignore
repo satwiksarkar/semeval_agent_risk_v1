@@ -3,19 +3,29 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# PyTorch checkpoints and tensors
+# PyTorch checkpoints, tensors, and outputs
 *.pt
 *.pth
 *.bin
 *.safetensors
-models/lora_adapters/
+models/lora_adapters*/
 outputs/
+phase4_outputs/
 
 # Data directories (raw and processed artifacts)
 data/raw/*
 !data/raw/.gitkeep
 data/processed/phase_1_dag/*
 !data/processed/phase_1_dag/.gitkeep
+data/processed/phase_2_verified/*
+!data/processed/phase_2_verified/.gitkeep
+data/processed/phase_2_verified_v2/*
+!data/processed/phase_2_verified_v2/.gitkeep
+
+# Secrets & local env
+.env
+.env.*
+!.env.example
 
 # Environments & IDEs
 .venv/
@@ -32,5 +42,3 @@ build/
 
 aliases.json
 predictions.jsonl
-
-
