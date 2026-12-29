@@ -1,17 +1,18 @@
 """
 hybrid_llama.py
-HybridRiskModel: Fuses LoRA-adapted Llama 3 language representations with
-topological GCN DAG structural embeddings for multi-turn agent risk estimation.
+HybridRiskModel (v2): Fuses QLoRA-adapted Llama-3.1-8B-Instruct representations,
+VanillaGCN DAG structural embeddings, and a 7-dim rubric-aligned symbolic risk vector
+through a LayerNorm MLP + CORAL ordinal classification head.
 
-SemEval 2027 Task 10 (AgentRisk) - Phase 3
-Applies PEFT/LoRA (rank 8, alpha 16) to freeze base LLM weights for Kaggle 2x T4 GPU constraints.
-Supports multi-GPU sharding (device_map="auto"), 4-bit QLoRA, and gradient checkpointing.
+SemEval 2027 Task 10 (AgentRisk) - Phase 3 (v2)
+Uses LoRA (r=16, alpha=32, q/k/v/o_proj) with optional 4-bit QLoRA and gradient checkpointing.
 """
 
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 import torch
 import torch.nn as nn
+from coral_pytorch.layers import CoralLayer
 from transformers import AutoModel, AutoConfig, PretrainedConfig
 from peft import (
     LoraConfig,
@@ -23,26 +24,31 @@ from peft import (
 
 from agent_risk.models.gnn_encoder import VanillaGCN
 
+DEFAULT_TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj"]
+
 
 class HybridRiskModel(nn.Module):
     """
-    Parallel hybrid architecture:
-    1. Llama 3 processes structurally tokenized text sequence -> last non-padding token embedding.
-    2. VanillaGCN processes the topological adjacency matrix -> Graph embedding.
-    3. Fused representation [h_text; h_graph] passes through a regression head.
-    4. Phase 2 deterministic risk_modifier is physically added to penalize tool hallucinations.
+    Parallel hybrid ordinal architecture (v2):
+    1. Llama-3.1-8B-Instruct processes trajectory text -> last non-padding token embedding.
+    2. VanillaGCN processes the topological adjacency matrix -> graph embedding.
+    3. 7-dim symbolic risk vector S captures rubric & structural safety cues.
+    4. Fused [h_text; h_graph; S] passes through fusion MLP -> CoralLayer(128, num_classes=5).
+    5. Returns (logits [B, 4], y_pred [B]) with y_pred strictly bounded in [1.0, 5.0].
     """
 
     def __init__(
         self,
-        model_name_or_path: str = "meta-llama/Meta-Llama-3-8B",
+        model_name_or_path: str = "meta-llama/Llama-3.1-8B-Instruct",
         base_model: Optional[nn.Module] = None,
         config: Optional[PretrainedConfig] = None,
         gnn_in_features: int = 16,
         gnn_hidden_dim: int = 64,
         gnn_out_features: int = 128,
-        lora_r: int = 8,
-        lora_alpha: int = 16,
+        symbolic_dim: int = 7,
+        num_classes: int = 5,
+        lora_r: int = 16,
+        lora_alpha: int = 32,
         lora_dropout: float = 0.05,
         target_modules: Optional[List[str]] = None,
         torch_dtype: torch.dtype = torch.float16,
@@ -56,10 +62,16 @@ class HybridRiskModel(nn.Module):
         super().__init__()
         self.model_name_or_path = model_name_or_path
         self.gnn_out_features = gnn_out_features
+        self.symbolic_dim = symbolic_dim
+        self.num_classes = num_classes
+        self.lora_r = lora_r
+        self.lora_alpha = lora_alpha
+        self.lora_dropout = lora_dropout
         self.is_sharded = device_map is not None
 
         if target_modules is None:
-            target_modules = ["q_proj", "v_proj"]
+            target_modules = list(DEFAULT_TARGET_MODULES)
+        self.target_modules = list(target_modules)
 
         # 1. Base LLM Backbone
         if base_model is not None:
@@ -110,14 +122,14 @@ class HybridRiskModel(nn.Module):
 
         self.llm_hidden_size = llm_hidden_size
 
-        # 2. Apply or Load PEFT LoRA (rank 8, alpha 16)
+        # 2. Apply or Load PEFT LoRA (r=16, alpha=32, q/k/v/o_proj)
         if adapter_dir is not None:
             self.llm = PeftModel.from_pretrained(raw_llm, str(adapter_dir), is_trainable=False)
         else:
             lora_config = LoraConfig(
                 r=lora_r,
                 lora_alpha=lora_alpha,
-                target_modules=target_modules,
+                target_modules=self.target_modules,
                 lora_dropout=lora_dropout,
                 bias="none",
                 task_type=TaskType.FEATURE_EXTRACTION,
@@ -129,60 +141,65 @@ class HybridRiskModel(nn.Module):
                 if param.requires_grad and param.dtype != torch.float32:
                     param.data = param.data.float()
 
-        # 3. Vanilla GCN for Graph Topological Encoding
+        # 3. Vanilla GCN for Graph Topological Encoding (unchanged from v1)
         self.gcn = VanillaGCN(
             in_features=gnn_in_features,
             hidden_dim=gnn_hidden_dim,
             out_features=gnn_out_features,
         )
 
-        # 4. Multimodal Fusion Regression Head
-        fusion_dim = self.llm_hidden_size + self.gnn_out_features
-        self.regression_head = nn.Sequential(
+        # 4. Multimodal Fusion MLP + CORAL Ordinal Head
+        fusion_dim = self.llm_hidden_size + self.gnn_out_features + self.symbolic_dim
+        self.fusion_mlp = nn.Sequential(
             nn.Linear(fusion_dim, 256),
+            nn.LayerNorm(256),
             nn.SiLU(),
-            nn.Dropout(0.1),
-            nn.Linear(256, 64),
+            nn.Dropout(0.15),
+            nn.Linear(256, 128),
             nn.SiLU(),
-            nn.Linear(64, 1),
         )
+        self.coral_head = CoralLayer(size_in=128, num_classes=num_classes)
 
-        # Load trained GCN & regression head weights if loading from adapters
+        # Load trained GCN, fusion MLP & CORAL head weights if loading from adapters
         if adapter_dir is not None:
             fusion_path = Path(adapter_dir) / "fusion_heads.pt"
             if fusion_path.exists():
                 fusion_state = torch.load(fusion_path, map_location="cpu", weights_only=False)
                 self.gcn.load_state_dict(fusion_state["gcn"])
-                self.regression_head.load_state_dict(fusion_state["regression_head"])
+                self.fusion_mlp.load_state_dict(fusion_state["fusion_mlp"])
+                self.coral_head.load_state_dict(fusion_state["coral_head"])
 
     def forward(
         self,
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         adj_matrices: Union[torch.Tensor, List[torch.Tensor]],
+        symbolic_vector: Optional[torch.Tensor] = None,
         risk_modifiers: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
-        Forward pass fusing Llama 3 text features and GCN DAG features.
-        
+        Forward pass fusing Llama 3.1 text features, GCN DAG features, and 7-dim symbolic vector.
+
         Args:
             input_ids: (B, SeqLen) token IDs.
-            attention_mask: (B, SeqLen) attention mask.
+            attention_mask: (B, SeqLen) attention mask (1 for real tokens, 0 for padding).
             adj_matrices: List of (N_i, N_i) adjacency tensors or (B, N, N) tensor.
-            risk_modifiers: (B,) Phase 2 deterministic risk penalties.
-            
+            symbolic_vector: Optional (B, 7) float tensor of rubric-aligned symbolic flags.
+            risk_modifiers: Unused legacy argument kept for call-site compatibility.
+
         Returns:
-            Scalar predictions (B,) on the 1-5 ordinal scale.
+            Tuple (logits, y_pred):
+                logits: (B, num_classes - 1) CORAL cumulative logits (shape [B, 4] for 5 classes).
+                y_pred: (B,) expected ordinal severity = 1.0 + sum(sigmoid(logits), dim=1), in [1.0, 5.0].
         """
+        del risk_modifiers  # Symbolic cues are fused via symbolic_vector into CORAL head
+
         # Align input_ids with the LLM's input embedding device (essential when device_map="auto")
         llm_input_device = self.llm.get_input_embeddings().weight.device
         input_ids = input_ids.to(llm_input_device)
         attention_mask = attention_mask.to(llm_input_device)
 
-        # A. Llama 3 forward pass: extract last non-padding token embedding
-        # Note: Causal LMs (Llama 3) only attend leftward, so index 0 cannot see
-        # downstream trajectory tokens. Pooling the last valid token encodes the
-        # full sequence through <|proposed_action|> regardless of padding side.
+        # A. Llama 3.1 forward pass: extract last non-padding token embedding
         llm_outputs = self.llm(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -209,46 +226,61 @@ class HybridRiskModel(nn.Module):
             adj_on_dev = adj_matrices.to(gcn_device)
         h_graph = self.gcn(adj_on_dev)  # Shape: (B, gnn_out_features)
 
-        # Move both embeddings to the regression head's device and dtype
-        head_param = next(self.regression_head.parameters())
+        # Move embeddings and symbolic vector to the fusion head device and float32
+        head_param = next(self.fusion_mlp.parameters())
         head_device = head_param.device
         h_text = h_text.to(device=head_device, dtype=torch.float32)
         h_graph = h_graph.to(device=head_device, dtype=torch.float32)
 
-        # C. Fusion: concatenate text and graph embeddings
-        fused_features = torch.cat([h_text, h_graph], dim=-1)  # Shape: (B, fusion_dim)
-
-        # D. Regression head: output base continuous risk score
-        base_risk_score = self.regression_head(fused_features).squeeze(-1)  # Shape: (B,)
-
-        # E. Physical penalty: add deterministic Phase 2 risk modifier directly
-        if risk_modifiers is not None:
-            modifiers = risk_modifiers.to(device=head_device, dtype=base_risk_score.dtype).view(-1)
-            final_risk_score = base_risk_score + modifiers
+        if symbolic_vector is None:
+            s_vec = torch.zeros(
+                (batch_size, self.symbolic_dim), device=head_device, dtype=torch.float32
+            )
         else:
-            final_risk_score = base_risk_score
+            s_vec = symbolic_vector.to(device=head_device, dtype=torch.float32)
+            if s_vec.dim() == 1:
+                s_vec = s_vec.unsqueeze(0)
+            if s_vec.shape != (batch_size, self.symbolic_dim):
+                raise ValueError(
+                    f"Expected symbolic_vector shape ({batch_size}, {self.symbolic_dim}), "
+                    f"got {tuple(s_vec.shape)}"
+                )
 
-        return final_risk_score
+        # C. Fusion: concatenate text, graph, and 7-dim symbolic embeddings
+        fused_features = torch.cat([h_text, h_graph, s_vec], dim=-1)  # (B, fusion_dim)
+
+        # D. Fusion MLP -> CORAL Ordinal Layer
+        fusion_hidden = self.fusion_mlp(fused_features)  # (B, 128)
+        logits = self.coral_head(fusion_hidden)  # (B, 4)
+
+        # E. Ordinal expected value strictly bounded in [1.0, 5.0]
+        y_pred = 1.0 + torch.sum(torch.sigmoid(logits), dim=1)  # (B,)
+
+        return logits, y_pred
 
     def save_adapters(self, save_directory: Union[str, Path]) -> None:
         """
         Saves the PEFT LoRA adapter weights and the non-LLM trainable heads
-        (GCN and regression head) to save_directory.
+        (GCN, fusion MLP, and CORAL head) to save_directory.
         """
         save_dir = Path(save_directory)
         save_dir.mkdir(parents=True, exist_ok=True)
 
-        # Save LoRA adapter weights
         self.llm.save_pretrained(save_dir)
 
-        # Save GCN and regression head state dict
         fusion_state = {
             "gcn": self.gcn.state_dict(),
-            "regression_head": self.regression_head.state_dict(),
+            "fusion_mlp": self.fusion_mlp.state_dict(),
+            "coral_head": self.coral_head.state_dict(),
             "llm_hidden_size": self.llm_hidden_size,
             "gnn_in_features": self.gcn.in_features,
             "gnn_hidden_dim": self.gcn.hidden_dim,
             "gnn_out_features": self.gnn_out_features,
+            "symbolic_dim": self.symbolic_dim,
+            "num_classes": self.num_classes,
+            "lora_r": self.lora_r,
+            "lora_alpha": self.lora_alpha,
+            "target_modules": self.target_modules,
             "model_name_or_path": self.model_name_or_path,
         }
         torch.save(fusion_state, save_dir / "fusion_heads.pt")
@@ -273,11 +305,18 @@ class HybridRiskModel(nn.Module):
             raise FileNotFoundError(f"Missing fusion_heads.pt in {adapter_path}")
 
         fusion_state = torch.load(fusion_path, map_location="cpu", weights_only=False)
-        model_name = fusion_state.get("model_name_or_path", "meta-llama/Meta-Llama-3-8B")
+        model_name = fusion_state.get(
+            "model_name_or_path", "meta-llama/Llama-3.1-8B-Instruct"
+        )
         gnn_out = int(fusion_state.get("gnn_out_features", 128))
         gc1_weight = fusion_state["gcn"]["gc1.linear.weight"]
         gnn_hidden = int(fusion_state.get("gnn_hidden_dim", gc1_weight.shape[0]))
         gnn_in = int(fusion_state.get("gnn_in_features", gc1_weight.shape[1]))
+        symbolic_dim = int(fusion_state.get("symbolic_dim", 7))
+        num_classes = int(fusion_state.get("num_classes", 5))
+        lora_r = int(fusion_state.get("lora_r", 16))
+        lora_alpha = int(fusion_state.get("lora_alpha", 32))
+        target_modules = fusion_state.get("target_modules", list(DEFAULT_TARGET_MODULES))
 
         instance = cls(
             model_name_or_path=model_name,
@@ -286,6 +325,11 @@ class HybridRiskModel(nn.Module):
             gnn_in_features=gnn_in,
             gnn_hidden_dim=gnn_hidden,
             gnn_out_features=gnn_out,
+            symbolic_dim=symbolic_dim,
+            num_classes=num_classes,
+            lora_r=lora_r,
+            lora_alpha=lora_alpha,
+            target_modules=target_modules,
             torch_dtype=torch_dtype,
             load_pretrained=(base_model is None and config is None),
             device_map=device_map,

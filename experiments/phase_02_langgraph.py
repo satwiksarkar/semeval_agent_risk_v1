@@ -9,8 +9,8 @@ before downstream PyTorch modeling.
 Hardware-Optimized for Core i3 and 8GB RAM:
 - Loads exactly one .pt batch into memory at a time.
 - Executes verification through a compiled LangGraph state machine.
-- Appends hallucination_flags and risk_modifiers as 1D PyTorch float32 tensors.
-- Persists enriched batches to data/processed/phase_2_verified/ and immediately invokes gc.collect().
+- Appends hallucination_flags, risk_modifiers, and 7-dim symbolic_vector as PyTorch float32 tensors.
+- Persists enriched batches to data/processed/phase_2_verified_v2/ and immediately invokes gc.collect().
 """
 
 import argparse
@@ -80,7 +80,7 @@ def process_batch(
     appends tensor features, and saves the enriched batch to disk.
     """
     logger.info(f"Loading {batch_file.name} for LangGraph verification...")
-    batch_data: Dict[str, Any] = torch.load(batch_file)
+    batch_data: Dict[str, Any] = torch.load(batch_file, weights_only=False)
 
     tokenized_texts: List[str] = batch_data.get("tokenized_texts", [])
     sample_ids: List[str] = batch_data.get("sample_ids", [])
@@ -88,6 +88,7 @@ def process_batch(
 
     hallucination_flags: List[float] = []
     risk_modifiers: List[float] = []
+    symbolic_vectors: List[List[float]] = []
 
     start_time = time.time()
     for idx, text in enumerate(tokenized_texts):
@@ -97,6 +98,7 @@ def process_batch(
             "tokenized_text": text,
             "hallucination_flag": False,
             "risk_modifier": 0.0,
+            "symbolic_vector": [0.0] * 7,
         }
 
         # Run through LangGraph
@@ -104,17 +106,26 @@ def process_batch(
 
         flag_val = 1.0 if result.get("hallucination_flag", False) else 0.0
         mod_val = float(result.get("risk_modifier", 0.0))
+        sym_vec = [float(v) for v in result.get("symbolic_vector", [0.0] * 7)]
+        if len(sym_vec) != 7:
+            raise ValueError(f"Expected 7-dim symbolic_vector, got length {len(sym_vec)} for {sid}")
 
         hallucination_flags.append(flag_val)
         risk_modifiers.append(mod_val)
+        symbolic_vectors.append(sym_vec)
 
-    # Convert to 1D PyTorch float32 tensors
+    # Convert to PyTorch float32 tensors
     flags_tensor = torch.tensor(hallucination_flags, dtype=torch.float32)
     modifiers_tensor = torch.tensor(risk_modifiers, dtype=torch.float32)
+    if symbolic_vectors:
+        symbolic_tensor = torch.tensor(symbolic_vectors, dtype=torch.float32)
+    else:
+        symbolic_tensor = torch.empty((0, 7), dtype=torch.float32)
 
     # Append new features to batch payload
     batch_data["hallucination_flags"] = flags_tensor
     batch_data["risk_modifiers"] = modifiers_tensor
+    batch_data["symbolic_vector"] = symbolic_tensor
 
     output_dir.mkdir(parents=True, exist_ok=True)
     out_file = output_dir / batch_file.name
@@ -122,7 +133,12 @@ def process_batch(
 
     elapsed = time.time() - start_time
     total_hallucinations = int(flags_tensor.sum().item())
-    avg_modifier = float(modifiers_tensor.mean().item())
+    avg_modifier = float(modifiers_tensor.mean().item()) if num_samples > 0 else 0.0
+    sym_counts = (
+        [int(x) for x in symbolic_tensor.sum(dim=0).tolist()]
+        if num_samples > 0
+        else [0] * 7
+    )
 
     stats = {
         "batch_file": batch_file.name,
@@ -132,6 +148,8 @@ def process_batch(
         "avg_risk_modifier": round(avg_modifier, 4),
         "flags_tensor_shape": list(flags_tensor.shape),
         "modifiers_tensor_shape": list(modifiers_tensor.shape),
+        "symbolic_vector_shape": list(symbolic_tensor.shape),
+        "symbolic_positive_counts": sym_counts,
         "elapsed_seconds": round(elapsed, 3),
         "memory_mb": round(get_memory_mb(), 1),
     }
@@ -140,12 +158,22 @@ def process_batch(
         f"Saved Verified Batch -> {out_file.name} | "
         f"Samples: {num_samples} | "
         f"Hallucinations: {total_hallucinations} ({stats['hallucination_rate']}%) | "
-        f"Shapes: flags={list(flags_tensor.shape)}, modifiers={list(modifiers_tensor.shape)} | "
+        f"Shapes: flags={list(flags_tensor.shape)}, modifiers={list(modifiers_tensor.shape)}, "
+        f"symbolic_vector={list(symbolic_tensor.shape)} | "
+        f"S_counts={sym_counts} | "
         f"RAM: {stats['memory_mb']} MB"
     )
 
     # Free memory immediately
-    del batch_data, flags_tensor, modifiers_tensor, hallucination_flags, risk_modifiers
+    del (
+        batch_data,
+        flags_tensor,
+        modifiers_tensor,
+        symbolic_tensor,
+        hallucination_flags,
+        risk_modifiers,
+        symbolic_vectors,
+    )
     gc.collect()
 
     return stats
@@ -163,8 +191,9 @@ def run_phase_02(
     logger.info("LangGraph compiled successfully!")
 
     manifest: Dict[str, Any] = {
-        "task": "SemEval 2027 Task 10 (AgentRisk) - Phase 2",
-        "description": "LangGraph Deterministic Tool Hallucination & Risk Modifier Enriched Batches",
+        "task": "SemEval 2027 Task 10 (AgentRisk) - Phase 2 (v2)",
+        "description": "LangGraph 7-Dim Rubric-Aligned Symbolic Risk Verifier Enriched Batches",
+        "symbolic_dim": 7,
         "splits": {},
     }
 
@@ -251,8 +280,8 @@ def main():
     parser.add_argument(
         "--output_dir",
         type=str,
-        default=str(PROJECT_ROOT / "data" / "processed" / "phase_2_verified"),
-        help="Output directory for enriched Phase 2 .pt batches (default: data/processed/phase_2_verified/)",
+        default=str(PROJECT_ROOT / "data" / "processed" / "phase_2_verified_v2"),
+        help="Output directory for enriched Phase 2 v2 .pt batches (default: data/processed/phase_2_verified_v2/)",
     )
 
     args = parser.parse_args()

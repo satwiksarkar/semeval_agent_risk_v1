@@ -27,6 +27,7 @@ dependencies = [
     "torch>=2.0.0",
     "transformers>=4.40.0",
     "peft>=0.10.0",
+    "coral-pytorch>=1.4.0",
     "outlines>=0.0.40",
 ]
 

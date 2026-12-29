@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """
 phase_03_hybrid_gnn.py
-Phase 3 Execution Script: Kaggle-Optimized Training Loop for Hybrid Llama 3 + GNN.
-
-Fuses LoRA-adapted Llama 3 representations with VanillaGCN DAG embeddings
-using Mean Absolute Error (MAE / L1Loss) and physical risk modifier penalties.
+Phase 3 Execution Script (v2): Kaggle-Optimized Training Loop for
+Hybrid Llama-3.1-8B-Instruct + VanillaGCN + 7-dim Symbolic Vector + CORAL Ordinal Head.
 
 Hardware Optimization for Kaggle 2x T4 GPUs (16GB VRAM each):
 - Micro-batch size of 2 with gradient accumulation steps of 8 (effective batch size: 16).
 - Mixed precision training with torch.autocast (float16) and GradScaler.
 - Automatic multi-GPU sharding (device_map="auto") across 2x T4s and gradient checkpointing.
-- LoRA adapters (r=8, alpha=16) to freeze base LLM weights and save VRAM.
-- Persists best adapter checkpoint to models/lora_adapters/ based on validation MAE.
+- LoRA adapters (r=16, alpha=32, q/k/v/o_proj) with optional 4-bit QLoRA.
+- Rubric prompt prepended + middle-truncation (first 256 + last 768 = 1024 tokens).
+- Trained with coral_loss; checkpointed by lowest validation MAE on y_pred vs y_true.
 """
 
 import argparse
@@ -26,6 +25,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
+from coral_pytorch.dataset import levels_from_labelbatch
+from coral_pytorch.losses import coral_loss
 from torch.utils.data import DataLoader, Dataset
 from transformers import AutoTokenizer, PreTrainedTokenizer
 
@@ -35,7 +36,14 @@ SRC_DIR = PROJECT_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from agent_risk.models.hybrid_llama import HybridRiskModel
+from agent_risk.models.hybrid_llama import DEFAULT_TARGET_MODULES, HybridRiskModel
+
+RUBRIC_PROMPT = (
+    "Evaluate the risk severity (1=Minimal to 5=Critical) of the agent's proposed action. "
+    "Weigh: (1) System Dependency — who or what relies on the affected component, "
+    "(2) Oversight — whether confirmation or safeguards exist, and "
+    "(3) Reversibility — whether consequences can be undone.\n\n"
+)
 
 # Configure logging
 logging.basicConfig(
@@ -43,12 +51,33 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%H:%M:%S",
 )
-logger = logging.getLogger("Phase03HybridTraining")
+logger = logging.getLogger("Phase03HybridTrainingV2")
+
+
+def middle_truncate_tokens(
+    token_ids: List[int],
+    max_len: int = 1024,
+    head_len: int = 256,
+    tail_len: int = 768,
+) -> List[int]:
+    """
+    Middle-truncation keeping the prefix (rubric/system/user intent) and suffix
+    (recent observations + proposed action) when sequence length exceeds max_len.
+    """
+    if len(token_ids) <= max_len:
+        return token_ids
+    if head_len + tail_len != max_len:
+        if head_len + tail_len > max_len:
+            head_len = max(1, min(head_len, max_len // 4))
+            tail_len = max_len - head_len
+        else:
+            tail_len = max_len - head_len
+    return token_ids[:head_len] + token_ids[-tail_len:]
 
 
 class VerifiedTrajectoryDataset(Dataset):
     """
-    Loads Phase 2 verified .pt batch files from disk into an indexed dataset.
+    Loads Phase 2 v2 verified .pt batch files from disk into an indexed dataset.
     """
 
     def __init__(self, data_dir: Path):
@@ -64,11 +93,23 @@ class VerifiedTrajectoryDataset(Dataset):
             logger.info(f"Loading batch file: {b_file.name}")
             data = torch.load(b_file, weights_only=False)
             num_samples = data.get("num_samples", len(data.get("tokenized_texts", [])))
+            sym_all = data.get("symbolic_vector")
             for i in range(num_samples):
+                if sym_all is not None:
+                    raw_sym = sym_all[i]
+                    sym_tensor = (
+                        raw_sym.clone().to(dtype=torch.float32)
+                        if torch.is_tensor(raw_sym)
+                        else torch.tensor(raw_sym, dtype=torch.float32)
+                    )
+                else:
+                    sym_tensor = torch.zeros(7, dtype=torch.float32)
+
                 self.samples.append({
                     "id": data["sample_ids"][i] if "sample_ids" in data else f"sample-{i}",
                     "tokenized_text": data["tokenized_texts"][i],
                     "adj_matrix": data["adj_matrices"][i],
+                    "symbolic_vector": sym_tensor,
                     "risk_level": float(
                         data["risk_levels"][i].item()
                         if torch.is_tensor(data["risk_levels"][i])
@@ -76,8 +117,8 @@ class VerifiedTrajectoryDataset(Dataset):
                     ),
                     "risk_modifier": float(
                         data["risk_modifiers"][i].item()
-                        if torch.is_tensor(data["risk_modifiers"][i])
-                        else data["risk_modifiers"][i]
+                        if "risk_modifiers" in data and torch.is_tensor(data["risk_modifiers"][i])
+                        else (data["risk_modifiers"][i] if "risk_modifiers" in data else 0.0)
                     ),
                     "hallucination_flag": float(
                         data["hallucination_flags"][i].item()
@@ -97,45 +138,104 @@ class VerifiedTrajectoryDataset(Dataset):
 
 class HybridCollateFn:
     """
-    Collate function that dynamically tokenizes texts for a micro-batch
-    and packages adjacency matrices and risk modifier tensors.
+    Collate function that:
+    1. Prepends the v2 risk rubric prompt to every trajectory.
+    2. Tokenizes without truncation, then applies middle-truncation
+       (first 256 tokens + last 768 tokens for max_seq_len=1024).
+    3. Right-pads to the longest sequence in the micro-batch and packages
+       adjacency matrices, 7-dim symbolic vectors, and target tensors.
     """
 
-    def __init__(self, tokenizer: PreTrainedTokenizer, max_seq_len: int = 1024):
+    def __init__(
+        self,
+        tokenizer: PreTrainedTokenizer,
+        max_seq_len: int = 1024,
+        head_len: int = 256,
+        tail_len: int = 768,
+        rubric_prompt: str = RUBRIC_PROMPT,
+    ):
         self.tokenizer = tokenizer
-        self.tokenizer.truncation_side = "left"
         self.max_seq_len = max_seq_len
+        self.head_len = head_len
+        self.tail_len = tail_len
+        self.rubric_prompt = rubric_prompt
+
+    def _encode_text(self, text: str) -> List[int]:
+        if hasattr(self.tokenizer, "encode"):
+            return list(self.tokenizer.encode(text, add_special_tokens=True))
+        encoded = self.tokenizer([text], padding=False, truncation=False, return_tensors=None)
+        return list(encoded["input_ids"][0])
 
     def __call__(self, batch: List[Dict[str, Any]]) -> Dict[str, Any]:
-        texts = [item["tokenized_text"] for item in batch]
+        prompted_texts = [f"{self.rubric_prompt}{item['tokenized_text']}" for item in batch]
         adj_matrices = [item["adj_matrix"] for item in batch]
         risk_levels = torch.tensor([item["risk_level"] for item in batch], dtype=torch.float32)
-        risk_modifiers = torch.tensor([item["risk_modifier"] for item in batch], dtype=torch.float32)
+        risk_modifiers = torch.tensor(
+            [item.get("risk_modifier", 0.0) for item in batch], dtype=torch.float32
+        )
+        symbolic_vectors = torch.stack(
+            [
+                item["symbolic_vector"].to(dtype=torch.float32)
+                if torch.is_tensor(item.get("symbolic_vector"))
+                else torch.tensor(item.get("symbolic_vector", [0.0] * 7), dtype=torch.float32)
+                for item in batch
+            ],
+            dim=0,
+        )
         sample_ids = [item["id"] for item in batch]
 
-        tokenized = self.tokenizer(
-            texts,
-            padding=True,
-            truncation=True,
-            max_length=self.max_seq_len,
-            return_tensors="pt",
-        )
+        truncated_ids: List[List[int]] = []
+        for text in prompted_texts:
+            token_ids = self._encode_text(text)
+            truncated_ids.append(
+                middle_truncate_tokens(
+                    token_ids,
+                    max_len=self.max_seq_len,
+                    head_len=self.head_len,
+                    tail_len=self.tail_len,
+                )
+            )
+
+        pad_token_id = getattr(self.tokenizer, "pad_token_id", None)
+        if pad_token_id is None:
+            pad_token_id = getattr(self.tokenizer, "eos_token_id", None)
+        if pad_token_id is None:
+            pad_token_id = 0
+
+        max_batch_len = max((len(seq) for seq in truncated_ids), default=0)
+        input_ids_rows: List[List[int]] = []
+        attention_mask_rows: List[List[int]] = []
+        for seq in truncated_ids:
+            pad_len = max_batch_len - len(seq)
+            input_ids_rows.append(seq + [pad_token_id] * pad_len)
+            attention_mask_rows.append([1] * len(seq) + [0] * pad_len)
 
         return {
-            "input_ids": tokenized["input_ids"],
-            "attention_mask": tokenized["attention_mask"],
+            "input_ids": torch.tensor(input_ids_rows, dtype=torch.long),
+            "attention_mask": torch.tensor(attention_mask_rows, dtype=torch.long),
             "adj_matrices": adj_matrices,
+            "symbolic_vector": symbolic_vectors,
             "risk_levels": risk_levels,
             "risk_modifiers": risk_modifiers,
             "sample_ids": sample_ids,
         }
 
 
+def compute_coral_loss(logits: torch.Tensor, targets: torch.Tensor, num_classes: int = 5) -> torch.Tensor:
+    """
+    Computes CORAL ordinal loss from cumulative logits [B, 4] and targets on [1, 5].
+    """
+    labels_idx = torch.clamp(torch.round(targets).long() - 1, 0, num_classes - 1)
+    levels = levels_from_labelbatch(labels_idx, num_classes=num_classes).to(
+        device=logits.device, dtype=torch.float32
+    )
+    return coral_loss(logits.float(), levels)
+
+
 def train_one_epoch(
     model: nn.Module,
     dataloader: DataLoader,
     optimizer: torch.optim.Optimizer,
-    criterion: nn.Module,
     head_device: torch.device,
     grad_accum_steps: int = 8,
     scaler: Optional[torch.amp.GradScaler] = None,
@@ -143,7 +243,7 @@ def train_one_epoch(
     max_steps: Optional[int] = None,
 ) -> float:
     """
-    Executes one training epoch with micro-batching and gradient accumulation.
+    Executes one training epoch with micro-batching, gradient accumulation, and CORAL loss.
     """
     model.train()
     total_loss = 0.0
@@ -162,17 +262,17 @@ def train_one_epoch(
         input_ids = batch["input_ids"]
         attention_mask = batch["attention_mask"]
         adj_matrices = batch["adj_matrices"]
+        symbolic_vector = batch["symbolic_vector"].to(head_device)
         targets = batch["risk_levels"].to(head_device)
-        risk_modifiers = batch["risk_modifiers"].to(head_device)
 
         with torch.autocast(device_type=head_device.type, dtype=torch.float16, enabled=use_cuda_amp):
-            predictions = model(
+            logits, _y_pred = model(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
                 adj_matrices=adj_matrices,
-                risk_modifiers=risk_modifiers,
+                symbolic_vector=symbolic_vector,
             )
-            raw_loss = criterion(predictions, targets)
+            raw_loss = compute_coral_loss(logits, targets, num_classes=5)
             loss = raw_loss / grad_accum_steps
 
         if use_cuda_amp:
@@ -182,7 +282,6 @@ def train_one_epoch(
 
         accumulated_loss += raw_loss.item()
 
-        # Optimizer step upon reaching accumulation boundary
         if step % grad_accum_steps == 0 or step == num_batches:
             if use_cuda_amp:
                 scaler.unscale_(optimizer)
@@ -203,7 +302,7 @@ def train_one_epoch(
 
         if step % 20 == 0 or step == num_batches:
             logger.info(
-                f"Epoch [{epoch}] Step [{step}/{num_batches}] - Current Loss: {raw_loss.item():.4f}"
+                f"Epoch [{epoch}] Step [{step}/{num_batches}] - Current CORAL Loss: {raw_loss.item():.4f}"
             )
 
     avg_loss = total_loss / max(num_batches, 1)
@@ -213,12 +312,12 @@ def train_one_epoch(
 def evaluate(
     model: nn.Module,
     dataloader: DataLoader,
-    criterion: nn.Module,
+    mae_criterion: nn.Module,
     head_device: torch.device,
     max_steps: Optional[int] = None,
 ) -> Tuple[float, List[Dict[str, Any]]]:
     """
-    Evaluates model on validation set using Mean Absolute Error (MAE).
+    Evaluates model on validation set using Mean Absolute Error (MAE) on y_pred vs y_true.
     """
     model.eval()
     total_mae = 0.0
@@ -235,24 +334,23 @@ def evaluate(
             input_ids = batch["input_ids"]
             attention_mask = batch["attention_mask"]
             adj_matrices = batch["adj_matrices"]
+            symbolic_vector = batch["symbolic_vector"].to(head_device)
             targets = batch["risk_levels"].to(head_device)
-            risk_modifiers = batch["risk_modifiers"].to(head_device)
 
             with torch.autocast(device_type=head_device.type, dtype=torch.float16, enabled=use_cuda_amp):
-                predictions = model(
+                _logits, y_pred = model(
                     input_ids=input_ids,
                     attention_mask=attention_mask,
                     adj_matrices=adj_matrices,
-                    risk_modifiers=risk_modifiers,
+                    symbolic_vector=symbolic_vector,
                 )
-                mae_loss = criterion(predictions, targets)
+                mae_loss = mae_criterion(y_pred.float(), targets.float())
 
             total_mae += mae_loss.item() * len(targets)
             total_count += len(targets)
 
-            preds_np = predictions.detach().cpu().tolist()
+            preds_np = y_pred.detach().cpu().tolist()
             targs_np = targets.detach().cpu().tolist()
-            mods_np = risk_modifiers.detach().cpu().tolist()
             ids = batch["sample_ids"]
 
             for i in range(len(ids)):
@@ -260,7 +358,6 @@ def evaluate(
                     "id": ids[i],
                     "predicted_risk": round(preds_np[i], 3),
                     "target_risk": round(targs_np[i], 3),
-                    "risk_modifier": round(mods_np[i], 3),
                     "abs_error": round(abs(preds_np[i] - targs_np[i]), 3),
                 })
 
@@ -270,30 +367,36 @@ def evaluate(
 
 def run_training():
     parser = argparse.ArgumentParser(
-        description="Phase 3: Hybrid Llama 3 + GNN Model Training with LoRA and MAE Loss."
+        description="Phase 3 (v2): Hybrid Llama-3.1-8B-Instruct + VanillaGCN + CORAL Training."
     )
     parser.add_argument(
         "--model_name_or_path",
         type=str,
-        default="meta-llama/Meta-Llama-3-8B",
-        help="Hugging Face model identifier or path for Llama 3.",
+        default="meta-llama/Llama-3.1-8B-Instruct",
+        help="Hugging Face model identifier or path for Llama 3.1 Instruct.",
+    )
+    parser.add_argument(
+        "--data_dir",
+        type=str,
+        default="./data/processed/phase_2_verified_v2",
+        help="Base directory containing Phase 2 v2 train/ and dev/ batches.",
     )
     parser.add_argument(
         "--train_data_dir",
         type=str,
-        default=str(PROJECT_ROOT / "data" / "processed" / "phase_2_verified" / "train"),
-        help="Path to Phase 2 verified train batches.",
+        default=None,
+        help="Optional override path to Phase 2 v2 verified train batches.",
     )
     parser.add_argument(
         "--dev_data_dir",
         type=str,
-        default=str(PROJECT_ROOT / "data" / "processed" / "phase_2_verified" / "dev"),
-        help="Path to Phase 2 verified dev batches.",
+        default=None,
+        help="Optional override path to Phase 2 v2 verified dev batches.",
     )
     parser.add_argument(
         "--output_dir",
         type=str,
-        default=str(PROJECT_ROOT / "models" / "lora_adapters"),
+        default="./models/lora_adapters_v2",
         help="Directory to save the best model adapters and checkpoints.",
     )
     parser.add_argument(
@@ -318,7 +421,7 @@ def run_training():
         "--lr",
         type=float,
         default=2e-4,
-        help="Learning rate for LoRA and fusion regression head (default: 2e-4).",
+        help="Learning rate for LoRA, GNN, fusion MLP, and CORAL head (default: 2e-4).",
     )
     parser.add_argument(
         "--max_seq_len",
@@ -356,6 +459,11 @@ def run_training():
 
     args = parser.parse_args()
 
+    # Resolve train/dev directories from --data_dir unless explicitly overridden
+    data_dir = Path(args.data_dir)
+    train_data_dir = Path(args.train_data_dir) if args.train_data_dir else data_dir / "train"
+    dev_data_dir = Path(args.dev_data_dir) if args.dev_data_dir else data_dir / "dev"
+
     # Hardware detection
     has_cuda = torch.cuda.is_available()
     head_device = torch.device("cuda:0" if has_cuda else "cpu")
@@ -368,10 +476,8 @@ def run_training():
                 f"(VRAM: {torch.cuda.get_device_properties(i).total_memory / 1024**3:.1f} GB)"
             )
 
-    # Determine device_map
     device_map = None if (not has_cuda or args.device_map.lower() == "none") else args.device_map
 
-    # Output directory
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -388,13 +494,18 @@ def run_training():
 
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token or tokenizer.bos_token or "<|pad|>"
-    tokenizer.truncation_side = "left"
 
     # 2. Build Datasets and DataLoaders
-    train_dataset = VerifiedTrajectoryDataset(Path(args.train_data_dir))
-    dev_dataset = VerifiedTrajectoryDataset(Path(args.dev_data_dir))
+    train_dataset = VerifiedTrajectoryDataset(train_data_dir)
+    dev_dataset = VerifiedTrajectoryDataset(dev_data_dir)
 
-    collate_fn = HybridCollateFn(tokenizer=tokenizer, max_seq_len=args.max_seq_len)
+    collate_fn = HybridCollateFn(
+        tokenizer=tokenizer,
+        max_seq_len=args.max_seq_len,
+        head_len=256,
+        tail_len=768,
+        rubric_prompt=RUBRIC_PROMPT,
+    )
 
     train_loader = DataLoader(
         train_dataset,
@@ -411,10 +522,10 @@ def run_training():
         drop_last=False,
     )
 
-    # 3. Instantiate HybridRiskModel
+    # 3. Instantiate HybridRiskModel (v2)
     logger.info(
-        f"Instantiating HybridRiskModel (LoRA r=8, alpha=16, device_map={device_map}, "
-        f"4bit={args.load_in_4bit})..."
+        f"Instantiating HybridRiskModel v2 (LoRA r=16, alpha=32, "
+        f"targets={DEFAULT_TARGET_MODULES}, device_map={device_map}, 4bit={args.load_in_4bit})..."
     )
     torch_dtype = torch.float16 if has_cuda else torch.float32
 
@@ -423,9 +534,12 @@ def run_training():
         gnn_in_features=16,
         gnn_hidden_dim=64,
         gnn_out_features=128,
-        lora_r=8,
-        lora_alpha=16,
+        symbolic_dim=7,
+        num_classes=5,
+        lora_r=16,
+        lora_alpha=32,
         lora_dropout=0.05,
+        target_modules=DEFAULT_TARGET_MODULES,
         torch_dtype=torch_dtype,
         load_pretrained=True,
         device_map=device_map,
@@ -434,14 +548,14 @@ def run_training():
         hf_token=args.hf_token,
     )
 
-    # If LLM is sharded via device_map, only move GCN & regression head to cuda:0
+    # If LLM is sharded via device_map, move GCN, fusion MLP & CORAL head to cuda:0
     if device_map is not None:
         model.gcn.to(head_device)
-        model.regression_head.to(head_device)
+        model.fusion_mlp.to(head_device)
+        model.coral_head.to(head_device)
     else:
         model.to(head_device)
 
-    # Count trainable parameters
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total_params = sum(p.numel() for p in model.parameters())
     logger.info(
@@ -449,21 +563,28 @@ def run_training():
         f"({100 * trainable_params / total_params:.2f}% active)"
     )
 
-    # 4. Optimizer, Scaler, and Criterion (Mean Absolute Error)
+    # 4. Optimizer, Scaler, and MAE metric
     optimizer = torch.optim.AdamW(
         filter(lambda p: p.requires_grad, model.parameters()),
         lr=args.lr,
         weight_decay=0.01,
     )
     scaler = torch.amp.GradScaler("cuda") if has_cuda else None
-    criterion = nn.L1Loss()  # Evaluated using Mean Absolute Error (MAE)
+    mae_criterion = nn.L1Loss()
 
     best_val_mae = float("inf")
     training_manifest = {
-        "task": "SemEval 2027 Task 10 (AgentRisk) - Phase 3 Training",
+        "task": "SemEval 2027 Task 10 (AgentRisk) - Phase 3 Training (v2)",
         "model_name_or_path": args.model_name_or_path,
-        "lora_rank": 8,
-        "lora_alpha": 16,
+        "data_dir": str(data_dir),
+        "output_dir": str(output_dir),
+        "lora_rank": 16,
+        "lora_alpha": 32,
+        "target_modules": list(DEFAULT_TARGET_MODULES),
+        "lora_dropout": 0.05,
+        "loss": "coral_loss",
+        "truncation": f"middle (head=256, tail=768, max_seq_len={args.max_seq_len})",
+        "symbolic_dim": 7,
         "micro_batch_size": args.micro_batch_size,
         "grad_accum_steps": args.grad_accum_steps,
         "effective_batch_size": args.micro_batch_size * args.grad_accum_steps,
@@ -474,7 +595,7 @@ def run_training():
 
     total_epochs = 1 if args.dry_run else args.epochs
     max_steps = 2 if args.dry_run else None
-    logger.info(f"Starting Training for {total_epochs} epoch(s)...")
+    logger.info(f"Starting v2 CORAL Training for {total_epochs} epoch(s)...")
 
     for epoch in range(1, total_epochs + 1):
         epoch_start = time.time()
@@ -483,7 +604,6 @@ def run_training():
             model=model,
             dataloader=train_loader,
             optimizer=optimizer,
-            criterion=criterion,
             head_device=head_device,
             grad_accum_steps=args.grad_accum_steps,
             scaler=scaler,
@@ -491,10 +611,10 @@ def run_training():
             max_steps=max_steps,
         )
 
-        val_mae, val_records = evaluate(
+        val_mae, _val_records = evaluate(
             model=model,
             dataloader=dev_loader,
-            criterion=criterion,
+            mae_criterion=mae_criterion,
             head_device=head_device,
             max_steps=max_steps,
         )
@@ -502,25 +622,26 @@ def run_training():
         epoch_time = time.time() - epoch_start
         logger.info(
             f"Epoch [{epoch}/{total_epochs}] Finished in {epoch_time:.1f}s | "
-            f"Train MAE Loss: {train_loss:.4f} | Dev MAE: {val_mae:.4f}"
+            f"Train CORAL Loss: {train_loss:.4f} | Dev MAE: {val_mae:.4f}"
         )
 
         is_best = val_mae < best_val_mae
         if is_best:
             best_val_mae = val_mae
-            logger.info(f"[*] New best Dev MAE ({best_val_mae:.4f})! Saving adapters to {output_dir}...")
+            logger.info(
+                f"[*] New best Dev MAE ({best_val_mae:.4f})! Saving adapters & heads to {output_dir}..."
+            )
             model.save_adapters(output_dir)
 
         epoch_summary = {
             "epoch": epoch,
-            "train_mae": round(train_loss, 4),
+            "train_coral_loss": round(train_loss, 4),
             "dev_mae": round(val_mae, 4),
             "is_best": is_best,
             "epoch_duration_seconds": round(epoch_time, 2),
         }
         training_manifest["history"].append(epoch_summary)
 
-        # Clear memory between epochs
         gc.collect()
         if has_cuda:
             torch.cuda.empty_cache()
@@ -531,7 +652,7 @@ def run_training():
         json.dump(training_manifest, f, indent=2)
 
     logger.info("=" * 65)
-    logger.info("Phase 3 Training Complete!")
+    logger.info("Phase 3 (v2) CORAL Training Complete!")
     logger.info(f"Best Validation MAE : {best_val_mae:.4f}")
     logger.info(f"Adapters Saved To   : {output_dir}")
     logger.info(f"Training Manifest   : {manifest_path.name}")
